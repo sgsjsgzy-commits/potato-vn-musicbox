@@ -11,7 +11,10 @@ namespace MusicBox.Core.Audio;
 public static class AudioProbe
 {
     public static readonly string[] PlayableExtensions =
-        [".ogg", ".opus", ".mp3", ".wav", ".flac", ".m4a", ".aac", ".wma"];
+    [
+        ".ogg", ".opus", ".mp3", ".wav", ".flac", ".m4a", ".aac", ".wma",
+        ".aif", ".aiff", ".nwa", ".rpgmvo", ".ogg_", ".m4a_",
+    ];
 
     /// <summary>
     /// Containers an archive can hold that are audio but not decodable here
@@ -28,11 +31,29 @@ public static class AudioProbe
         UndecodableAudioExtensions.Contains(Path.GetExtension(name).ToLowerInvariant());
 
     /// <summary>Returns duration in seconds, or 0 when it cannot be determined.</summary>
-    public static double GetDuration(Stream stream)
+    public static double GetDuration(Stream stream) => GetDuration(stream, fileNameHint: null, sourcePathHint: null);
+
+    /// <summary>Returns duration in seconds using optional filename/path hints for wrapper formats.</summary>
+    public static double GetDuration(Stream stream, string? fileNameHint, string? sourcePathHint = null)
     {
         try
         {
             if (!stream.CanSeek) return 0;
+
+            string ext = string.IsNullOrWhiteSpace(fileNameHint)
+                ? string.Empty
+                : Path.GetExtension(fileNameHint).ToLowerInvariant();
+
+            if (ext == ".nwa")
+                return NwaDecoder.GetDuration(stream);
+
+            if (RpgMakerDecoder.IsEncryptedExtension(ext))
+            {
+                using var decrypted = RpgMakerDecoder.TryOpenDecryptedStream(
+                    stream, fileNameHint!, sourcePathHint, leaveOpen: true);
+                return decrypted is not null ? GetDuration(decrypted, fileNameHint: null) : 0;
+            }
+
             long start = stream.Position;
 
             Span<byte> head = stackalloc byte[12];
@@ -46,8 +67,15 @@ public static class AudioProbe
             if (head[..4].SequenceEqual("RIFF"u8) && head[8..12].SequenceEqual("WAVE"u8))
                 return ProbeWav(stream);
 
+            if (head[..4].SequenceEqual("FORM"u8)
+                && (head[8..12].SequenceEqual("AIFF"u8) || head[8..12].SequenceEqual("AIFC"u8)))
+                return ProbeAiff(stream);
+
             if (head[..4].SequenceEqual("fLaC"u8))
                 return ProbeFlac(stream);
+
+            if (head[4..8].SequenceEqual("ftyp"u8))
+                return ProbeMp4(stream);
 
             if (head[..3].SequenceEqual("ID3"u8))
                 return ProbeMp3(stream, skipId3: true);
@@ -149,6 +177,132 @@ public static class AudioProbe
         }
 
         return byteRate > 0 ? dataSize / (double)byteRate : 0;
+    }
+
+    private static double ProbeAiff(Stream stream)
+    {
+        stream.Position = 12;
+        Span<byte> hdr = stackalloc byte[8];
+        Span<byte> comm = stackalloc byte[18];
+
+        for (int i = 0; i < 64 && stream.Position + 8 <= stream.Length; i++)
+        {
+            if (stream.Read(hdr) != 8) break;
+            uint size = BinaryPrimitives.ReadUInt32BigEndian(hdr[4..8]);
+
+            if (hdr[..4].SequenceEqual("COMM"u8) && size >= 18 && stream.Position + 18 <= stream.Length)
+            {
+                if (stream.Read(comm) != 18) return 0;
+                uint sampleFrames = BinaryPrimitives.ReadUInt32BigEndian(comm[2..6]);
+                double sampleRate = ReadIeeeExtended80(comm[8..18]);
+                return sampleRate > 0 && sampleFrames > 0 ? sampleFrames / sampleRate : 0;
+            }
+
+            long skip = size + (size & 1);
+            if (skip <= 0 || stream.Position + skip > stream.Length) break;
+            stream.Position += skip;
+        }
+
+        return 0;
+    }
+
+    private static double ReadIeeeExtended80(ReadOnlySpan<byte> bytes)
+    {
+        int expRaw = ((bytes[0] & 0x7F) << 8) | bytes[1];
+        ulong mantissa = BinaryPrimitives.ReadUInt64BigEndian(bytes[2..10]);
+        if (expRaw == 0 && mantissa == 0) return 0;
+        if (expRaw == 0x7FFF) return 0;
+        int exp = expRaw - 16383;
+        return mantissa * Math.Pow(2.0, exp - 63);
+    }
+
+    private static double ProbeMp4(Stream stream)
+    {
+        long moovStart = -1, moovEnd = -1;
+        if (!TryFindAtom(stream, 0, stream.Length, "moov"u8, out moovStart, out moovEnd))
+            return 0;
+
+        if (!TryFindAtom(stream, moovStart, moovEnd, "mvhd"u8, out long mvhdStart, out long mvhdEnd))
+            return 0;
+
+        int payloadLen = (int)Math.Min(64, mvhdEnd - mvhdStart);
+        if (payloadLen < 20) return 0;
+
+        byte[] buf = new byte[payloadLen];
+        stream.Position = mvhdStart;
+        stream.ReadExactly(buf);
+
+        byte version = buf[0];
+        if (version == 0 && payloadLen >= 20)
+        {
+            uint timescale = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(12, 4));
+            uint duration = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(16, 4));
+            return timescale > 0 ? duration / (double)timescale : 0;
+        }
+
+        if (version == 1 && payloadLen >= 32)
+        {
+            uint timescale = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(20, 4));
+            ulong duration = BinaryPrimitives.ReadUInt64BigEndian(buf.AsSpan(24, 8));
+            return timescale > 0 ? duration / (double)timescale : 0;
+        }
+
+        return 0;
+    }
+
+    private static bool TryFindAtom(
+        Stream stream,
+        long rangeStart,
+        long rangeEnd,
+        ReadOnlySpan<byte> targetType,
+        out long payloadStart,
+        out long payloadEnd)
+    {
+        payloadStart = 0;
+        payloadEnd = 0;
+        Span<byte> hdr = stackalloc byte[8];
+        Span<byte> extSizeBuf = stackalloc byte[8];
+
+        long pos = rangeStart;
+        for (int i = 0; i < 256 && pos + 8 <= rangeEnd; i++)
+        {
+            stream.Position = pos;
+            if (stream.Read(hdr) != 8) break;
+
+            uint size32 = BinaryPrimitives.ReadUInt32BigEndian(hdr[..4]);
+            long headerLen = 8;
+            long totalSize;
+
+            if (size32 == 0)
+            {
+                totalSize = rangeEnd - pos;
+            }
+            else if (size32 == 1)
+            {
+                if (pos + 16 > rangeEnd || stream.Read(extSizeBuf) != 8) break;
+                ulong size64 = BinaryPrimitives.ReadUInt64BigEndian(extSizeBuf);
+                if (size64 < 16 || size64 > long.MaxValue) break;
+                totalSize = (long)size64;
+                headerLen = 16;
+            }
+            else
+            {
+                totalSize = size32;
+            }
+
+            if (totalSize < headerLen || pos + totalSize > rangeEnd) break;
+
+            if (hdr[4..8].SequenceEqual(targetType))
+            {
+                payloadStart = pos + headerLen;
+                payloadEnd = pos + totalSize;
+                return true;
+            }
+
+            pos += totalSize;
+        }
+
+        return false;
     }
 
     private static double ProbeFlac(Stream stream)
@@ -431,22 +585,53 @@ public static class AudioProbe
     /// to drop encrypted or misidentified archive entries before they reach the
     /// player.
     /// </summary>
-    public static bool LooksLikeAudio(Stream stream)
+    public static bool LooksLikeAudio(Stream stream) =>
+        LooksLikeAudio(stream, fileNameHint: null, sourcePathHint: null);
+
+    public static bool LooksLikeAudio(Stream stream, string? fileNameHint, string? sourcePathHint = null)
     {
         try
         {
             if (!stream.CanSeek) return true;
+
+            string ext = string.IsNullOrWhiteSpace(fileNameHint)
+                ? string.Empty
+                : Path.GetExtension(fileNameHint).ToLowerInvariant();
+
+            if (ext == ".nwa")
+                return NwaDecoder.LooksLikeNwa(stream);
+
+            if (RpgMakerDecoder.IsEncryptedExtension(ext))
+            {
+                using var decrypted = RpgMakerDecoder.TryOpenDecryptedStream(
+                    stream, fileNameHint!, sourcePathHint, leaveOpen: true);
+                return decrypted is not null && LooksLikeAudio(decrypted, fileNameHint: null);
+            }
+
             long start = stream.Position;
             Span<byte> head = stackalloc byte[12];
             int read = stream.Read(head);
             stream.Position = start;
             if (read < 4) return false;
 
-            return head[..4].SequenceEqual("OggS"u8)
-                   || head[..4].SequenceEqual("RIFF"u8)
-                   || head[..4].SequenceEqual("fLaC"u8)
-                   || head[..3].SequenceEqual("ID3"u8)
-                   || (head[0] == 0xFF && (head[1] & 0xE0) == 0xE0);
+            if (head[..4].SequenceEqual("OggS"u8)
+                || head[..4].SequenceEqual("RIFF"u8)
+                || head[..4].SequenceEqual("fLaC"u8)
+                || head[..3].SequenceEqual("ID3"u8)
+                || (head[0] == 0xFF && (head[1] & 0xE0) == 0xE0))
+                return true;
+
+            if (read >= 12
+                && head[..4].SequenceEqual("FORM"u8)
+                && (head[8..12].SequenceEqual("AIFF"u8) || head[8..12].SequenceEqual("AIFC"u8)))
+                return true;
+
+            if (read >= 8 && head[4..8].SequenceEqual("ftyp"u8))
+                return true;
+
+            // ASF / WMA header GUID prefix (30 26 B2 75 8E 66 CF 11)
+            ReadOnlySpan<byte> asfMagic = [0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11];
+            return read >= 8 && head[..8].SequenceEqual(asfMagic);
         }
         catch
         {

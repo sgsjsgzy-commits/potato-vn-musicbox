@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using MusicBox.Core.Audio;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 using NVorbis;
@@ -151,7 +152,10 @@ public sealed class AudioEngine : IDisposable
             ".opus" => TryCreateVorbis(stream) ?? TryCreateMediaFoundation(stream),
             ".mp3" => TryCreateMp3(stream) ?? TryCreateMediaFoundation(stream),
             ".wav" => TryCreateWav(stream) ?? TryCreateMediaFoundation(stream),
-            ".flac" or ".m4a" or ".aac" or ".wma" or ".aif" or ".aiff" => TryCreateMediaFoundation(stream),
+            ".nwa" => TryCreateNwa(stream) ?? TryCreateMediaFoundation(stream),
+            ".aif" or ".aiff" => TryCreateAiff(stream) ?? TryCreateMediaFoundation(stream),
+            ".rpgmvo" or ".ogg_" or ".m4a_" => TryCreateBySignature(stream),
+            ".flac" or ".m4a" or ".aac" or ".wma" => TryCreateMediaFoundation(stream),
             _ => null,
         };
 
@@ -211,6 +215,31 @@ public sealed class AudioEngine : IDisposable
         try
         {
             return new WaveFileReader(stream);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static WaveStream? TryCreateNwa(Stream stream)
+    {
+        try
+        {
+            var wavStream = NwaDecoder.DecodeToWavStream(stream);
+            return new WaveFileReader(wavStream);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static WaveStream? TryCreateAiff(Stream stream)
+    {
+        try
+        {
+            return new AiffFileReader(stream);
         }
         catch
         {

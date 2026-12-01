@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using MusicBox.Core.Archives;
+using MusicBox.Core.Audio;
 using MusicBox.Core.Models;
 using MusicBox.Core.Scanning;
 using PotatoVN.MusicBox.Models;
@@ -41,10 +43,21 @@ public sealed class MusicLibraryService
         return true;
     }
 
-    /// <summary>True when the cache exists but the install folder was touched since.</summary>
+    public string GetFilterSignature()
+    {
+        string minPart = _data.EnableMinDurationFilter
+            ? Math.Clamp(_data.MinDurationMinutes, 0.1, 60.0).ToString("0.##", CultureInfo.InvariantCulture)
+            : "off";
+        return $"v2|v={_data.IncludeVoice}|se={_data.IncludeSoundEffects}|p={_data.ProbeDuration}|min={minPart}";
+    }
+
+    /// <summary>True when the cache exists but the install folder or filter settings changed since.</summary>
     public bool IsStale(string gameKey, string gamePath)
     {
         if (!_cache.TryGet(gameKey, out var cached)) return true;
+
+        if (!string.Equals(cached.FilterSignature, GetFilterSignature(), StringComparison.Ordinal))
+            return true;
 
         if (!string.Equals(cached.GamePath, gamePath, StringComparison.OrdinalIgnoreCase)) return true;
 
@@ -78,6 +91,8 @@ public sealed class MusicLibraryService
                 IncludeVoice = _data.IncludeVoice,
                 IncludeSoundEffects = _data.IncludeSoundEffects,
                 ProbeDuration = _data.ProbeDuration,
+                EnableMinDurationFilter = _data.EnableMinDurationFilter,
+                MinMusicMinutes = _data.MinDurationMinutes,
             };
 
             var library = await Task.Run(
@@ -85,7 +100,7 @@ public sealed class MusicLibraryService
                 token);
 
             _memory[key] = library;
-            _cache.Set(key, ToCache(library));
+            _cache.Set(key, ToCache(library, GetFilterSignature()));
             return library;
         }
         finally
@@ -126,8 +141,9 @@ public sealed class MusicLibraryService
 
         if (source.IsLooseFile)
         {
-            return new FileStream(source.FilePath, FileMode.Open, FileAccess.Read,
+            Stream fs = new FileStream(source.FilePath, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
+            return WrapDecodedStreamIfNeeded(fs, track.FileName, source.FilePath);
         }
 
         var reader = ArchiveRegistry.TryOpen(source.ArchivePath)
@@ -148,7 +164,17 @@ public sealed class MusicLibraryService
         var stream = reader.OpenEntryStream(entry);
 
         // Wrap so the archive reader is disposed together with the stream.
-        return new ReaderBoundStream(stream, reader);
+        Stream bound = new ReaderBoundStream(stream, reader);
+        return WrapDecodedStreamIfNeeded(bound, track.FileName, source.ArchivePath);
+    }
+
+    private static Stream WrapDecodedStreamIfNeeded(Stream rawStream, string fileName, string? sourcePathHint)
+    {
+        if (!RpgMakerDecoder.IsEncryptedExtension(fileName))
+            return rawStream;
+
+        return RpgMakerDecoder.TryOpenDecryptedStream(rawStream, fileName, sourcePathHint, leaveOpen: false)
+               ?? rawStream;
     }
 
     private static GameMusicLibrary FromCache(CachedLibrary cached)
@@ -191,12 +217,13 @@ public sealed class MusicLibraryService
         return library;
     }
 
-    private static CachedLibrary ToCache(GameMusicLibrary library)
+    private static CachedLibrary ToCache(GameMusicLibrary library, string filterSignature)
     {
         var cached = new CachedLibrary
         {
             GameName = library.GameName,
             GamePath = library.GamePath,
+            FilterSignature = filterSignature,
             ScannedAt = library.ScannedAt,
         };
 

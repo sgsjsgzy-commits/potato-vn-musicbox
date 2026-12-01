@@ -12,7 +12,7 @@ if (args.Length == 0)
         PotatoVN.MusicBox scanner test bench
 
         Commands:
-          scan <game folder> [--voice] [--se] [--no-probe]   Scan a game folder
+          scan <game folder> [--voice] [--se] [--no-probe] [--min-minutes <n>]   Scan a game folder
           archive <file>                                      Dump archive index
           play <file|archive::entry>                          Verify a payload is audio
         """);
@@ -50,11 +50,25 @@ switch (args[0])
 static void RunScan(string[] args)
 {
     string path = args[1];
+    double minMinutes = 1.0;
+    bool enableMinDuration = false;
+    for (int i = 2; i < args.Length - 1; i++)
+    {
+        if (args[i] == "--min-minutes" && double.TryParse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture, out double parsed))
+        {
+            enableMinDuration = true;
+            minMinutes = parsed;
+            break;
+        }
+    }
+
     var options = new MusicScanner.ScanOptions
     {
         IncludeVoice = args.Contains("--voice"),
         IncludeSoundEffects = args.Contains("--se"),
         ProbeDuration = !args.Contains("--no-probe"),
+        EnableMinDurationFilter = enableMinDuration,
+        MinMusicMinutes = minMinutes,
     };
 
     var scanner = new MusicScanner();
@@ -82,7 +96,7 @@ static void RunScan(string[] args)
 static void RunProbe(string root, string? reportPath)
 {
     string[] extensions =
-        [".xp3", ".arc", ".pak", ".pac", ".noa", ".ypf", ".rpa", ".nsa", ".dat", ".bin", ".pck", ".int", ".afa", ".owp"];
+        [".xp3", ".arc", ".pak", ".pac", ".noa", ".ypf", ".rpa", ".nsa", ".dat", ".bin", ".pck", ".int", ".afa", ".owp", ".pfs", ".ovk", ".resource", ".ress"];
 
     var report = new StringBuilder();
     int total = 0, ok = 0, fail = 0;
@@ -191,8 +205,9 @@ static void RunPlay(string target)
         // A plain audio file is accepted as well, so decoded test output can be
         // verified without going through an archive.
         using var file = File.OpenRead(archive);
-        Console.WriteLine($"Audio: {AudioProbe.LooksLikeAudio(file)}");
-        Console.WriteLine($"Duration: {AudioProbe.GetDuration(file):F1}s");
+        string name = Path.GetFileName(archive);
+        Console.WriteLine($"Audio: {AudioProbe.LooksLikeAudio(file, name, archive)}");
+        Console.WriteLine($"Duration: {AudioProbe.GetDuration(file, name, archive):F1}s");
         file.Position = 0;
         var magic = new byte[16];
         file.ReadExactly(magic);
@@ -209,8 +224,8 @@ static void RunPlay(string target)
     }
 
     using var stream = reader.OpenEntryStream(entry);
-    Console.WriteLine($"Audio: {AudioProbe.LooksLikeAudio(stream)}");
-    Console.WriteLine($"Duration: {AudioProbe.GetDuration(stream):F1}s");
+    Console.WriteLine($"Audio: {AudioProbe.LooksLikeAudio(stream, entry.Name, archive)}");
+    Console.WriteLine($"Duration: {AudioProbe.GetDuration(stream, entry.Name, archive):F1}s");
 
     // Dump the first bytes so the container can be identified by eye.
     stream.Position = 0;

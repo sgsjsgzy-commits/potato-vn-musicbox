@@ -41,7 +41,7 @@ public static class ArchiveRegistry
     public static readonly string[] SupportedExtensions =
     [
         ".xp3", ".arc", ".pak", ".pac", ".noa", ".ypf", ".rpa", ".nsa", ".dat", ".bin", ".pck",
-        ".int", ".afa", ".owp", ".pack",
+        ".int", ".afa", ".owp", ".pack", ".pfs", ".ovk", ".resource", ".ress",
     ];
 
     /// <summary>
@@ -75,6 +75,8 @@ public static class ArchiveRegistry
     private static readonly List<Func<string, IArchiveReader?>> Factories =
     [
         Xp3Reader.TryOpen,
+        PfsReader.TryOpen,
+        OvkReader.TryOpen,
         LinkReader.TryOpen,
         YpfReader.TryOpen,
         RpaReader.TryOpen,
@@ -93,6 +95,7 @@ public static class ArchiveRegistry
         FavoriteBinReader.TryOpen,
         SimpleArcReader.TryOpen,
         XorOggReader.TryOpen,
+        UnityResourceReader.TryOpen,
     ];
 
     /// <summary>True when the file starts with one of the known archive signatures.</summary>
@@ -121,6 +124,9 @@ public static class ArchiveRegistry
                 [0x54, 0x41, 0x43, 0x54, ..] => true, // TACTICS_ARC_FILE
                 [0x45, 0x6E, 0x74, 0x69, ..] => true, // Entis NOA
                 [0x50, 0x41, 0x43, 0x20, ..] => true, // "PAC " (Softpal)
+                [0x70, 0x66, 0x38, ..] => true,       // pf8 (Artemis PFS)
+                [0x70, 0x66, 0x36, ..] => true,       // pf6 (Artemis PFS)
+                [0x70, 0x66, 0x32, ..] => true,       // pf2 (Artemis PFS)
                 _ => false,
             };
         }

@@ -39,6 +39,39 @@ public sealed class MusicBoxSettingsControl : StackPanel
             "扫描时读取音频头以显示时长。关闭可加快扫描速度。",
             Toggle(data.ProbeDuration, value => data.ProbeDuration = value)));
 
+        var minDurationBox = new NumberBox
+        {
+            Value = Math.Clamp(data.MinDurationMinutes, 0.1, 60.0),
+            Minimum = 0.1,
+            Maximum = 60.0,
+            SmallChange = 0.5,
+            LargeChange = 1.0,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+            Width = 140,
+            PlaceholderText = "1.0",
+            IsEnabled = data.EnableMinDurationFilter,
+        };
+        minDurationBox.ValueChanged += (_, args) =>
+        {
+            if (double.IsNaN(args.NewValue) || args.NewValue <= 0) return;
+            double clamped = Math.Clamp(Math.Round(args.NewValue, 2), 0.1, 60.0);
+            _data.MinDurationMinutes = clamped;
+        };
+
+        Children.Add(SettingRow(
+            "启用最低时长过滤",
+            "开启后，只有达到设定分钟数的曲目才会归为音乐，低于该时长的短音频不会作为音乐收录。",
+            Toggle(data.EnableMinDurationFilter, value =>
+            {
+                data.EnableMinDurationFilter = value;
+                minDurationBox.IsEnabled = value;
+            })));
+
+        Children.Add(SettingRow(
+            "最低音乐时长（分钟）",
+            "超过或等于该时长的曲目才算作音乐（支持小数，例如 0.5 分钟 = 30 秒）。开关开启后修改将自动触发重新扫描。",
+            minDurationBox));
+
         Children.Add(SectionHeader("播放"));
         Children.Add(SettingRow(
             "记住上次播放",

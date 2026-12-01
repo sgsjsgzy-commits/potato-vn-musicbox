@@ -21,6 +21,12 @@ public partial class PluginData : ObservableRecipient
     /// <summary>Probe track duration while scanning (can be turned off on slow disks).</summary>
     [ObservableProperty] private bool _probeDuration = true;
 
+    /// <summary>Filter out tracks shorter than <see cref="MinDurationMinutes"/> from music.</summary>
+    [ObservableProperty] private bool _enableMinDurationFilter;
+
+    /// <summary>Minimum duration in minutes for a track to qualify as music when filtering is enabled.</summary>
+    [ObservableProperty] private double _minDurationMinutes = 1.0;
+
     /// <summary>Restore the previous queue and position when the player opens.</summary>
     [ObservableProperty] private bool _rememberPlayback = true;
 
@@ -71,6 +77,7 @@ public sealed class CachedLibrary
 {
     public string GameName { get; set; } = string.Empty;
     public string GamePath { get; set; } = string.Empty;
+    public string FilterSignature { get; set; } = string.Empty;
     public DateTime ScannedAt { get; set; }
     public List<CachedTrack> Tracks { get; set; } = [];
     public List<string> Warnings { get; set; } = [];

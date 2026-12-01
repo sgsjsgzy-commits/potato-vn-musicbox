@@ -297,9 +297,22 @@ public sealed partial class MusicBoxPage : Page
         _library = library;
         _allTracks.Clear();
 
+        var settings = Plugin.Current.Settings;
+        double minSeconds = settings.EnableMinDurationFilter
+            ? Math.Max(0.0, settings.MinDurationMinutes * 60.0)
+            : 0.0;
+
         int index = 1;
         foreach (var track in library.Tracks)
         {
+            if (minSeconds > 0
+                && track.Kind == TrackKind.Bgm
+                && track.DurationSeconds > 0
+                && track.DurationSeconds < minSeconds)
+            {
+                continue;
+            }
+
             _allTracks.Add(new TrackItem(track, index++));
         }
 
@@ -328,7 +341,8 @@ public sealed partial class MusicBoxPage : Page
             WarningBar.IsOpen = false;
         }
 
-        AlbumSubtitle.Text = $"{library.Bgm.Count()} 首 BGM · {library.Tracks.Count} 首曲目 · {library.ScanDuration.TotalSeconds:F1}s";
+        int bgmCount = _allTracks.Count(t => t.Track.Kind == TrackKind.Bgm);
+        AlbumSubtitle.Text = $"{bgmCount} 首 BGM · {_allTracks.Count} 首曲目 · {library.ScanDuration.TotalSeconds:F1}s";
     }
 
     private void ApplyTrackFilter()

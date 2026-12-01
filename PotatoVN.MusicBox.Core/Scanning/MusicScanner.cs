@@ -21,6 +21,7 @@ public sealed class MusicScanner
     [
         ".xp3", ".arc", ".pak", ".pac", ".noa", ".ypf", ".rpa", ".nsa",
         ".bin", ".int", ".afa", ".owp", ".pck", ".pack",
+        ".pfs", ".ovk", ".resource", ".ress",
     ];
 
     /// <summary>Folders that almost always contain voice clips rather than music.</summary>
@@ -55,8 +56,17 @@ public sealed class MusicScanner
         /// <summary>Probe duration by reading container headers (slower for archives).</summary>
         public bool ProbeDuration { get; init; } = true;
 
+        /// <summary>When true, tracks shorter than <see cref="MinMusicMinutes"/> are excluded from BGM.</summary>
+        public bool EnableMinDurationFilter { get; init; } = false;
+
+        /// <summary>Minimum track duration in minutes to count as music when <see cref="EnableMinDurationFilter"/> is enabled.</summary>
+        public double MinMusicMinutes { get; init; } = 1.0;
+
         /// <summary>Maximum archive file size to probe, in bytes.</summary>
         public long MaxArchiveSize { get; init; } = 8L * 1024 * 1024 * 1024;
+
+        internal double MinMusicDurationSeconds =>
+            EnableMinDurationFilter ? Math.Max(0.0, MinMusicMinutes * 60.0) : 0.0;
     }
 
     public GameMusicLibrary Scan(
@@ -178,7 +188,29 @@ public sealed class MusicScanner
     {
         string relative = Path.GetRelativePath(gameRoot, file);
         string folder = Path.GetDirectoryName(relative)?.Replace('\\', '/') ?? string.Empty;
-        var kind = Classify(folder, Path.GetFileName(file));
+        string fileName = Path.GetFileName(file);
+        var kind = Classify(folder, fileName);
+
+        bool canPromoteByDuration = options.EnableMinDurationFilter && kind == TrackKind.Unknown;
+        if (!canPromoteByDuration && !ShouldInclude(kind, options)) return;
+
+        bool probeDuration = options.ProbeDuration || options.EnableMinDurationFilter || canPromoteByDuration;
+        double duration = 0;
+        if (probeDuration)
+        {
+            duration = ProbeFile(file, fileName);
+
+            // A file that carries an audio extension but neither decodes nor
+            // looks like its container is encrypted by the engine. Listing it
+            // would only produce silence.
+            if (duration <= 0 && !LooksLikeAudioFile(file, fileName))
+            {
+                library.Warnings.Add($"{fileName}：文件已加密，无法播放");
+                return;
+            }
+        }
+
+        kind = ApplyMinDurationRule(kind, duration, options);
         if (!ShouldInclude(kind, options)) return;
 
         string id = MakeId(file, relative);
@@ -188,10 +220,11 @@ public sealed class MusicScanner
         {
             Id = id,
             Title = MakeTitle(Path.GetFileNameWithoutExtension(file)),
-            FileName = Path.GetFileName(file),
+            FileName = fileName,
             RelativeFolder = folder,
             Container = "文件",
             Kind = kind,
+            DurationSeconds = duration,
             SearchText = MakeSearchText(Path.GetFileNameWithoutExtension(file), folder),
             Source = new ArchiveEntry
             {
@@ -201,30 +234,16 @@ public sealed class MusicScanner
             },
         };
 
-        if (options.ProbeDuration)
-        {
-            track.DurationSeconds = ProbeFile(file);
-
-            // A file that carries an audio extension but neither decodes nor
-            // looks like its container is encrypted by the engine. Listing it
-            // would only produce silence.
-            if (track.DurationSeconds <= 0 && !LooksLikeAudioFile(file))
-            {
-                library.Warnings.Add($"{Path.GetFileName(file)}：文件已加密，无法播放");
-                return;
-            }
-        }
-
         library.Tracks.Add(track);
     }
 
     /// <summary>Reads the first bytes of a loose file to confirm its container.</summary>
-    private static bool LooksLikeAudioFile(string path)
+    private static bool LooksLikeAudioFile(string path, string fileName)
     {
         try
         {
             using var stream = File.OpenRead(path);
-            return AudioProbe.LooksLikeAudio(stream);
+            return AudioProbe.LooksLikeAudio(stream, fileName, path);
         }
         catch
         {
@@ -292,7 +311,7 @@ public sealed class MusicScanner
                 // ".owp" is a masked Ogg stream under a proprietary extension;
                 // the reader unmasked it already, so sniff the payload and give
                 // it the container extension that matches.
-                if (IsMaskedContainer(entryForScan.Name) && LooksPlayable(reader, entryForScan))
+                if (IsMaskedContainer(entryForScan.Name) && LooksPlayable(reader, entryForScan, archivePath))
                 {
                     entryForScan = entryForScan.WithName(
                         Path.GetFileNameWithoutExtension(entryForScan.Name) + ".ogg");
@@ -307,32 +326,81 @@ public sealed class MusicScanner
             }
 
             var kind = Classify(entryForScan.EntryPath, entryForScan.Name);
+            double? probedDuration = null;
             if (kind == TrackKind.Unknown)
             {
-                if (archiveIsVoice) kind = TrackKind.Voice;
-                else if (archiveIsMusic) kind = TrackKind.Bgm;
-                else if (IsPlaceholderEntry(entryForScan.EntryPath))
+                if (archiveIsVoice)
                 {
-                    // A protected index hides the folder layout, so music and
-                    // effects can only be told apart by length: one-shots are
-                    // seconds long while background tracks run for minutes.
-                    double length = ProbeDuration(reader, entryForScan);
-                    if (length > 0) kind = length >= MinMusicSeconds ? TrackKind.Bgm : TrackKind.SoundEffect;
+                    kind = TrackKind.Voice;
+                }
+                else if (archiveIsMusic && !options.EnableMinDurationFilter)
+                {
+                    kind = TrackKind.Bgm;
+                }
+                else if (IsPlaceholderEntry(entryForScan.EntryPath)
+                         || IsSyntheticTrackArchive(reader.FormatName)
+                         || options.EnableMinDurationFilter)
+                {
+                    // A protected or table-only index hides layout, or the user
+                    // enabled a strict minimum duration threshold: probe length
+                    // so music and effects can be separated cleanly.
+                    double length = ProbeDuration(reader, entryForScan, archivePath);
+                    probedDuration = length;
+                    if (length > 0)
+                    {
+                        double threshold = options.EnableMinDurationFilter
+                            ? options.MinMusicDurationSeconds
+                            : MinMusicSeconds;
+                        kind = length >= threshold ? TrackKind.Bgm : TrackKind.SoundEffect;
+                    }
+                    else if (archiveIsMusic)
+                    {
+                        kind = TrackKind.Bgm;
+                    }
                 }
             }
 
-            if (!ShouldInclude(kind, options)) continue;
+            bool mightReclassifyByDuration = options.EnableMinDurationFilter && kind == TrackKind.Bgm;
+            if (!mightReclassifyByDuration && !ShouldInclude(kind, options)) continue;
 
             if (entryForScan.IsEncrypted && !reader.CanDecryptPayload)
             {
                 // The reader cannot undo this archive's encryption, but the flag
                 // is frequently set on plain payloads, so give it one chance
                 // before dropping the entry.
-                if (!LooksPlayable(reader, entryForScan))
+                if (!LooksPlayable(reader, entryForScan, archivePath))
                 {
                     skippedEncrypted++;
                     continue;
                 }
+            }
+
+            double duration = probedDuration ?? 0;
+            bool shouldProbeDuration = options.ProbeDuration || options.EnableMinDurationFilter;
+            if (shouldProbeDuration && probedDuration is null)
+            {
+                try
+                {
+                    using var stream = reader.OpenEntryStream(entryForScan);
+                    if (!AudioProbe.LooksLikeAudio(stream, entryForScan.Name, archivePath)) continue;
+                    duration = AudioProbe.GetDuration(stream, entryForScan.Name, archivePath);
+                }
+                catch
+                {
+                    // Encrypted payloads can throw; keep the entry but without a duration.
+                }
+            }
+
+            kind = ApplyMinDurationRule(kind, duration, options);
+            if (!ShouldInclude(kind, options)) continue;
+
+            // When the payload has to be decoded to be recognised, a failed
+            // open means it stays masked; report that instead of listing it.
+            if (!shouldProbeDuration && entryForScan.IsEncrypted && !reader.CanDecryptPayload
+                && !LooksPlayable(reader, entryForScan, archivePath))
+            {
+                undecryptablePayload++;
+                continue;
             }
 
             string id = MakeId(archivePath, entryForScan.EntryPath);
@@ -348,32 +416,10 @@ public sealed class MusicScanner
                 Container = reader.FormatName,
                 ArchiveName = archiveName,
                 Kind = kind,
+                DurationSeconds = duration,
                 SearchText = MakeSearchText(Path.GetFileNameWithoutExtension(entryForScan.Name), entryForScan.EntryPath),
                 Source = entryForScan,
             };
-
-            if (options.ProbeDuration)
-            {
-                try
-                {
-                    using var stream = reader.OpenEntryStream(entryForScan);
-                    if (!AudioProbe.LooksLikeAudio(stream)) continue;
-                    track.DurationSeconds = AudioProbe.GetDuration(stream);
-                }
-                catch
-                {
-                    // Encrypted payloads can throw; keep the entry but without a duration.
-                }
-            }
-
-            // When the payload has to be decoded to be recognised, a failed
-            // open means it stays masked; report that instead of listing it.
-            if (!options.ProbeDuration && entryForScan.IsEncrypted && !reader.CanDecryptPayload
-                && !LooksPlayable(reader, entryForScan))
-            {
-                undecryptablePayload++;
-                continue;
-            }
 
             library.Tracks.Add(track);
         }
@@ -411,13 +457,37 @@ public sealed class MusicScanner
                && name.AsSpan(1).IndexOfAnyExcept("0123456789") < 0;
     }
 
+    private static TrackKind ApplyMinDurationRule(TrackKind kind, double durationSeconds, ScanOptions options)
+    {
+        if (!options.EnableMinDurationFilter || options.MinMusicDurationSeconds <= 0)
+            return kind;
+
+        if (kind == TrackKind.Unknown)
+        {
+            if (durationSeconds <= 0) return TrackKind.Unknown;
+            return durationSeconds >= options.MinMusicDurationSeconds
+                ? TrackKind.Bgm
+                : TrackKind.SoundEffect;
+        }
+
+        if (kind == TrackKind.Bgm && durationSeconds > 0 && durationSeconds < options.MinMusicDurationSeconds)
+            return TrackKind.SoundEffect;
+
+        return kind;
+    }
+
+    private static bool IsSyntheticTrackArchive(string formatName) =>
+        formatName is "OVK" or "UNITY";
+
     /// <summary>Opens the payload just long enough to read its duration.</summary>
-    private static double ProbeDuration(IArchiveReader reader, ArchiveEntry entry)
+    private static double ProbeDuration(IArchiveReader reader, ArchiveEntry entry, string archivePath)
     {
         try
         {
             using var stream = reader.OpenEntryStream(entry);
-            return AudioProbe.LooksLikeAudio(stream) ? AudioProbe.GetDuration(stream) : 0;
+            return AudioProbe.LooksLikeAudio(stream, entry.Name, archivePath)
+                ? AudioProbe.GetDuration(stream, entry.Name, archivePath)
+                : 0;
         }
         catch
         {
@@ -429,12 +499,12 @@ public sealed class MusicScanner
     /// Reads an entry's container magic without decoding it, used to tell a
     /// playable payload from one that is still masked.
     /// </summary>
-    private static bool LooksPlayable(IArchiveReader reader, ArchiveEntry entry)
+    private static bool LooksPlayable(IArchiveReader reader, ArchiveEntry entry, string archivePath)
     {
         try
         {
             using var stream = reader.OpenEntryStream(entry);
-            return AudioProbe.LooksLikeAudio(stream);
+            return AudioProbe.LooksLikeAudio(stream, entry.Name, archivePath);
         }
         catch
         {
@@ -600,12 +670,12 @@ public sealed class MusicScanner
         }
     }
 
-    private static double ProbeFile(string path)
+    private static double ProbeFile(string path, string fileName)
     {
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return AudioProbe.GetDuration(fs);
+            return AudioProbe.GetDuration(fs, fileName, path);
         }
         catch
         {

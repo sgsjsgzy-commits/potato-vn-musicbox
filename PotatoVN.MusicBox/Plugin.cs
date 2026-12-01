@@ -47,7 +47,7 @@ public partial class Plugin : IPlugin, IPluginSetting
     {
         Id = new Guid("43537402-ca22-49ac-a82d-b23af37b65d8"),
         Name = "音乐盒",
-        Description = "无需启动游戏，直接浏览并播放游戏自带的 BGM。\n支持 XP3、LINK、YPF、RPA、BGI、NSA 等常见 Galgame 归档格式。",
+        Description = "无需启动游戏，直接浏览并播放游戏自带的 BGM。\n支持 XP3、PFS、OVK、LINK、YPF、RPA、BGI、NSA、Unity 等 25+ 种常见归档与音频格式。",
     };
 
     public async Task InitializeAsync(IPotatoVnApi hostApi)
